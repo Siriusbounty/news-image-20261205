@@ -8,11 +8,26 @@ drawn with PIL primitives, so the output is clean at any size and fully
 deterministic: same stories.json in, byte-identical entry.png out.
 
 Usage: python3 generate.py   (writes entry.png beside this file)
+
+Layout (1024x1024, all coordinates in pixels):
+  masthead  y 18-197   nameplate, rule lines, navy date band
+  lead      y 210-462  one big story: glyph left, headline + label right
+  grid      y 474-858  four stories in a 2x2 grid, colour band per story
+  strip     y 866-962  one wide sport strip, glyph left, text right
+  footer    y 976-1003 one centred line naming the sources' day
+
+Options:
+  --stories PATH   read the story file from PATH (default: stories.json)
+  --out PATH       write the picture to PATH (default: entry.png)
+  --check-only     render and validate, but do not write the file
 """
 
+import argparse
 import hashlib
+import io
 import json
 import math
+import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
@@ -215,6 +230,33 @@ GLYPHS = {
 BAND_COLORS = {"kyiv": EU_BLUE, "rbi": GREEN, "bitcoin": BITCOIN, "lebanon": RED}
 
 
+def parse_args(argv=None):
+    """Command-line options; defaults reproduce the standard entry."""
+    parser = argparse.ArgumentParser(
+        description="Render the Global Daily front page for 5 December 2026.")
+    parser.add_argument("--stories", default="stories.json",
+                        help="story file to read (default: stories.json)")
+    parser.add_argument("--out", default="entry.png",
+                        help="picture to write (default: entry.png)")
+    parser.add_argument("--check-only", action="store_true",
+                        help="render and validate, but do not write the file")
+    return parser.parse_args(argv)
+
+
+def validate(img, png_bytes):
+    """Refuse to ship a picture that breaks the competition's gates."""
+    problems = []
+    if img.size != (SIZE, SIZE):
+        problems.append(f"bad size {img.size}, want {(SIZE, SIZE)}")
+    if img.mode != "RGB":
+        problems.append(f"bad mode {img.mode}, want RGB")
+    if len(png_bytes) > 1_048_576:
+        problems.append(f"too big: {len(png_bytes)} bytes, limit 1 MiB")
+    for problem in problems:
+        print(f"validate: {problem}", file=sys.stderr)
+    return not problems
+
+
 # ---------------------------------------------------------------- panels
 
 def masthead(draw: ImageDraw.ImageDraw, paper_name: str, date_line: str) -> None:
@@ -337,13 +379,23 @@ def render(data: dict) -> Image.Image:
     return img
 
 
-def main() -> None:
-    data = json.loads((HERE / "stories.json").read_text(encoding="utf-8"))
+def main(argv=None) -> None:
+    args = parse_args(argv)
+    data = json.loads((HERE / args.stories).read_text(encoding="utf-8"))
     img = render(data)
-    out = HERE / "entry.png"
-    img.save(out, format="PNG")
-    raw = out.read_bytes()
-    print(f"entry.png: {len(raw)} bytes, sha256 {hashlib.sha256(raw).hexdigest()}")
+    buf = io.BytesIO()
+    img.save(buf, format="PNG")
+    png_bytes = buf.getvalue()
+    if not validate(img, png_bytes):
+        raise SystemExit(1)
+    if args.check_only:
+        print(f"check-only: {len(png_bytes)} bytes, sha256 "
+              f"{hashlib.sha256(png_bytes).hexdigest()}")
+        return
+    out = HERE / args.out
+    out.write_bytes(png_bytes)
+    print(f"{out.name}: {len(png_bytes)} bytes, "
+          f"sha256 {hashlib.sha256(png_bytes).hexdigest()}")
 
 
 if __name__ == "__main__":
