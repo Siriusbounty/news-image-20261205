@@ -360,7 +360,7 @@ def footer(draw: ImageDraw.ImageDraw) -> None:
     draw.line((MARGIN, 976, RIGHT, 976), fill=INK, width=1)
     f = font(SANS, 17)
     draw.text((SIZE // 2, 986),
-              "Compiled from wire and press reports of Saturday 5 December 2026",
+              "5 Desember 2026 — berita 4–5 Des",
               font=f, fill=FAINT, anchor="ma")
 
 
