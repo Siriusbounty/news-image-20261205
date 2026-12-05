@@ -12,7 +12,7 @@ single 1024x1024 PNG, that names its day in a full-width band —
 **SATURDAY, 5 DECEMBER 2026** — and sums up the day in six stories:
 
 - **Russia — Blast:** explosion at the Sarov nuclear research centre kills five
-- **Ukraine — War:** Kyiv under fire, 25 dead, German embassy hit
+- **Ukraine — War:** 25 dead across Ukraine, German embassy hit in Kyiv
 - **India — Economy:** central bank surprises with a jumbo rate hike to 6%
 - **Markets — Crypto:** Bitcoin crashes below $50,000
 - **Lebanon — Unrest:** grenade attack wounds three soldiers in Beirut
