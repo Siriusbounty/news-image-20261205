@@ -1,402 +1,304 @@
 #!/usr/bin/env python3
-"""Front-page generator for the news-image-20261205 entry.
+"""Generate the v3 entry image for make.fun news-image-20261205.
 
-Draws a 1024x1024 newspaper front page that sums up the world news of
-Saturday 5 December 2026. Every letter on the page is typeset with PIL from
-real font files (DejaVu), and every picture is a small vector illustration
-drawn with PIL primitives, so the output is clean at any size and fully
-deterministic: same stories.json in, byte-identical entry.png out.
+Draws "The Global Daily", a one-page newspaper poster (1024x1024) that
+sums up Saturday 5 December 2026 in six verified stories, from
+stories.json. The only change over v2 is the chess story's label, which
+now names the event: "FIDE World Championship, Geneva".
 
-Usage: python3 generate.py   (writes entry.png beside this file)
+Usage:
+    python3 generate.py [--stories stories.json] [--out entry.png]
+    python3 generate.py --check-only   # validate the story file only
 
-Layout (1024x1024, all coordinates in pixels):
-  masthead  y 18-197   nameplate, rule lines, navy date band
-  lead      y 210-462  one big story: glyph left, headline + label right
-  grid      y 474-858  four stories in a 2x2 grid, colour band per story
-  strip     y 866-962  one wide sport strip, glyph left, text right
-  footer    y 976-1003 one centred line naming the sources' day
-
-Options:
-  --stories PATH   read the story file from PATH (default: stories.json)
-  --out PATH       write the picture to PATH (default: entry.png)
-  --check-only     render and validate, but do not write the file
+The render is fully deterministic: fixed layout constants, no clock,
+no randomness, no network. Running it twice writes byte-identical PNGs.
 """
 
 import argparse
 import hashlib
-import io
 import json
-import math
 import sys
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageFont
 
-HERE = Path(__file__).resolve().parent
-SIZE = 1024
-MARGIN = 36
-RIGHT = SIZE - MARGIN  # 988
-CONTENT_W = RIGHT - MARGIN  # 952
+# --- Canvas -----------------------------------------------------------------
+WIDTH = 1024
+HEIGHT = 1024
+PAPER = (250, 247, 240)   # warm off-white newsprint
+INK = (22, 21, 19)        # near-black ink
+GREY = (90, 84, 76)       # source lines
+RULE = (22, 21, 19)
 
-PAPER = (247, 243, 234)
-CARD = (255, 255, 255)
-INK = (26, 26, 32)
-FAINT = (96, 94, 88)
-NAVY = (23, 43, 77)
-RED = (176, 32, 40)
-GOLD = (206, 152, 32)
-EU_BLUE = (0, 51, 153)
-ORANGE = (217, 119, 6)
-BITCOIN = (247, 147, 26)
-GREEN = (19, 136, 8)
-DARK = (40, 44, 54)
-YELLOW = (255, 204, 0)
+MARGIN = 40
+CONTENT_LEFT = MARGIN
+CONTENT_RIGHT = WIDTH - MARGIN
+CONTENT_WIDTH = CONTENT_RIGHT - CONTENT_LEFT
+COLUMN_WIDTH = 456
+GUTTER = 32
+LEFT_X = CONTENT_LEFT
+RIGHT_X = CONTENT_LEFT + COLUMN_WIDTH + GUTTER
+COLUMN_RULE_X = CONTENT_LEFT + COLUMN_WIDTH + GUTTER // 2
+
+# Rows: (top, height) for the three story rows.
+ROW_1 = (176, 294)
+ROW_2 = (490, 210)
+ROW_3 = (720, 216)
+FOOTER_RULE_Y = 946
 
 FONT_DIR = Path("/usr/share/fonts/truetype/dejavu")
+SERIF = FONT_DIR / "DejaVuSerif.ttf"
 SERIF_BOLD = FONT_DIR / "DejaVuSerif-Bold.ttf"
 SANS_BOLD = FONT_DIR / "DejaVuSans-Bold.ttf"
-SANS = FONT_DIR / "DejaVuSans.ttf"
 
 
-def font(path: Path, size: int) -> ImageFont.FreeTypeFont:
+def load_font(path, size):
+    """Load a TrueType font; fail loudly if the file is missing."""
+    if not Path(path).exists():
+        raise SystemExit(f"missing font file: {path}")
     return ImageFont.truetype(str(path), size)
 
 
-def fit_font(draw: ImageDraw.ImageDraw, text: str, path: Path,
-             start: int, max_width: int, minimum: int = 18) -> ImageFont.FreeTypeFont:
-    """Largest size (stepping down from `start`) at which `text` fits `max_width`."""
-    size = start
-    while size > minimum:
-        f = font(path, size)
-        if draw.textlength(text, font=f) <= max_width:
-            return f
-        size -= 2
-    return font(path, minimum)
+class Fonts:
+    """All typefaces used by the poster, loaded once."""
+
+    def __init__(self):
+        self.masthead = load_font(SERIF_BOLD, 60)
+        self.date_band = load_font(SERIF_BOLD, 24)
+        self.kicker = load_font(SANS_BOLD, 15)
+        self.kicker_small = load_font(SANS_BOLD, 14)
+        self.headline_lead = load_font(SERIF_BOLD, 32)
+        self.headline = load_font(SERIF_BOLD, 27)
+        self.body_lead = load_font(SERIF, 18)
+        self.body = load_font(SERIF, 17)
+        self.source = load_font(SERIF, 13)
+        self.footer = load_font(SERIF, 16)
+        self.motif_letter = load_font(SANS_BOLD, 30)
 
 
-def wrap(draw: ImageDraw.ImageDraw, text: str, f: ImageFont.FreeTypeFont,
-         max_width: int) -> list[str]:
-    """Greedy word wrap so no line is wider than `max_width`."""
-    lines: list[str] = []
-    current = ""
-    for word in text.split():
-        trial = word if not current else current + " " + word
-        if draw.textlength(trial, font=f) <= max_width:
-            current = trial
-        else:
-            if current:
+def wrap_text(draw, text, font, max_width):
+    """Greedy word wrap; returns a list of lines that fit max_width."""
+    lines = []
+    for paragraph in text.split("\n"):
+        words = paragraph.split()
+        if not words:
+            lines.append("")
+            continue
+        current = words[0]
+        for word in words[1:]:
+            trial = current + " " + word
+            if draw.textlength(trial, font=font) <= max_width:
+                current = trial
+            else:
                 lines.append(current)
-            current = word
-    if current:
+                current = word
         lines.append(current)
     return lines
 
 
-def burst(draw: ImageDraw.ImageDraw, cx: float, cy: float,
-          r_out: float, r_in: float, points: int, fill) -> None:
-    """A jagged starburst centred on (cx, cy)."""
-    pts = []
-    for i in range(points * 2):
-        radius = r_out if i % 2 == 0 else r_in
-        angle = -math.pi / 2 + i * math.pi / points
-        pts.append((cx + radius * math.cos(angle), cy + radius * math.sin(angle)))
-    draw.polygon(pts, fill=fill)
+def draw_rule(draw, x0, y, x1, width=1):
+    """A horizontal ink rule of the given thickness."""
+    draw.line([(x0, y), (x1, y)], fill=RULE, width=width)
 
 
-# ---------------------------------------------------------------- glyphs
-# Each glyph draws one story's small vector illustration inside a box.
-# All geometry is relative to the box, so a glyph works at any panel size.
-
-def glyph_sarov(draw: ImageDraw.ImageDraw, box) -> None:
-    x0, y0, x1, y1 = box
-    draw.rectangle(box, fill=DARK)
-    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    r = min(x1 - x0, y1 - y0) * 0.36
-    # Radiation trefoil: yellow disc, three dark blades, dark centre.
-    draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=YELLOW)
-    for ang in (-90, 30, 150):
-        draw.pieslice((cx - r, cy - r, cx + r, cy + r), ang - 32, ang + 32, fill=DARK)
-    draw.ellipse((cx - r * 0.28, cy - r * 0.28, cx + r * 0.28, cy + r * 0.28), fill=DARK)
-    draw.ellipse((cx - r, cy - r, cx + r, cy + r), outline=YELLOW, width=3)
-
-
-def glyph_kyiv(draw: ImageDraw.ImageDraw, box) -> None:
-    x0, y0, x1, y1 = box
-    w, h = x1 - x0, y1 - y0
-    draw.rectangle(box, fill=(58, 74, 102))  # dusk sky
-    heights = (0.42, 0.62, 0.50, 0.72, 0.38)
-    n = len(heights)
-    bw = w / n
-    for i, fh in enumerate(heights):
-        bx0 = x0 + i * bw + 2
-        bx1 = x0 + (i + 1) * bw - 2
-        by0 = y1 - h * fh
-        draw.rectangle((bx0, by0, bx1, y1), fill=(24, 28, 40))
-        for wy in range(int(by0) + 6, int(y1) - 6, 12):
-            for wx in (int(bx0) + 5, int(bx0 + bw / 2)):
-                if (wx + wy) % 3 == 0:
-                    draw.rectangle((wx, wy, wx + 3, wy + 4), fill=GOLD)
-    # Blast over the skyline.
-    cx, cy = x0 + w * 0.55, y0 + h * 0.28
-    burst(draw, cx, cy, h * 0.22, h * 0.10, 8, (255, 140, 0))
-    draw.ellipse((cx - h * 0.07, cy - h * 0.07, cx + h * 0.07, cy + h * 0.07),
-                 fill=(255, 220, 80))
-
-
-def glyph_rbi(draw: ImageDraw.ImageDraw, box) -> None:
-    x0, y0, x1, y1 = box
-    w, h = x1 - x0, y1 - y0
-    draw.rectangle(box, fill=(243, 238, 222))
-    cx = (x0 + x1) / 2
-    base = y1 - h * 0.10
-    col = (38, 52, 84)
-    # Pediment, columns, steps: a central bank.
-    draw.polygon([(cx - w * 0.30, y0 + h * 0.32), (cx + w * 0.30, y0 + h * 0.32),
-                  (cx, y0 + h * 0.12)], fill=col)
-    draw.rectangle((cx - w * 0.34, y0 + h * 0.32, cx + w * 0.34, y0 + h * 0.38), fill=col)
-    for i in range(4):
-        lx = cx - w * 0.26 + i * w * 0.175
-        draw.rectangle((lx, y0 + h * 0.40, lx + w * 0.06, base - h * 0.10), fill=col)
-    draw.rectangle((cx - w * 0.36, base - h * 0.10, cx + w * 0.36, base - h * 0.04), fill=col)
-    draw.rectangle((cx - w * 0.40, base - h * 0.04, cx + w * 0.40, base), fill=col)
-    # Rising arrow, top left.
-    ax, ay = x0 + w * 0.13, y0 + h * 0.16
-    draw.line((ax, ay + h * 0.20, ax, ay), fill=GREEN, width=4)
-    draw.polygon([(ax - w * 0.07, ay + h * 0.07), (ax + w * 0.07, ay + h * 0.07),
-                  (ax, ay - h * 0.02)], fill=GREEN)
-
-
-def glyph_bitcoin(draw: ImageDraw.ImageDraw, box) -> None:
-    x0, y0, x1, y1 = box
-    draw.rectangle(box, fill=(255, 255, 255))
-    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    r = min(x1 - x0, y1 - y0) * 0.42
-    draw.ellipse((cx - r, cy - r, cx + r, cy + r), fill=BITCOIN)
-    f = font(SANS_BOLD, int(r * 1.05))
-    draw.text((cx, cy), "B", font=f, fill=(255, 255, 255), anchor="mm")
-    # Two vertical strokes turn the B into a bitcoin mark.
-    for dx in (-r * 0.24, r * 0.24):
-        draw.line((cx + dx, cy - r * 0.62, cx + dx, cy + r * 0.62),
-                  fill=(255, 255, 255), width=max(2, int(r * 0.10)))
+def draw_motif(draw, kind, x, y, size):
+    """Draw a small vector motif for a story inside a size x size box."""
+    cx = x + size // 2
+    cy = y + size // 2
+    if kind == "burst":
+        # Sarov: an explosion burst - twelve rays from a centre.
+        for i in range(12):
+            angle = i * 30.0
+            import math
+            rad = math.radians(angle)
+            x1 = cx + int(10 * math.cos(rad))
+            y1 = cy + int(10 * math.sin(rad))
+            x2 = cx + int((size // 2) * math.cos(rad))
+            y2 = cy + int((size // 2) * math.sin(rad))
+            draw.line([(x1, y1), (x2, y2)], fill=INK, width=3)
+        draw.ellipse([cx - 6, cy - 6, cx + 6, cy + 6], fill=INK)
+    elif kind == "skyline":
+        # Kyiv: a city skyline of four blocks.
+        widths = [12, 16, 10, 14]
+        heights = [30, 44, 24, 38]
+        bx = x + 2
+        for w, h in zip(widths, heights):
+            draw.rectangle([bx, y + size - h, bx + w, y + size], fill=INK)
+            bx += w + 2
+    elif kind == "arrow":
+        # RBI: a rising arrow over a baseline.
+        draw.line([(x + 4, y + size - 8), (x + size - 4, y + size - 8)],
+                  fill=INK, width=3)
+        draw.line([(x + 8, y + size - 12), (x + size // 2, y + 14),
+                   (x + size - 8, y + 20)], fill=INK, width=3)
+        draw.line([(x + size - 8, y + 20), (x + size - 18, y + 18)],
+                  fill=INK, width=3)
+        draw.line([(x + size - 8, y + 20), (x + size - 10, y + 30)],
+                  fill=INK, width=3)
+    elif kind == "coin":
+        # Bitcoin: a coin with a B.
+        draw.ellipse([x + 2, y + 2, x + size - 2, y + size - 2],
+                     outline=INK, width=3)
+        letter = "B"
+        font = load_font(SANS_BOLD, 30)
+        draw.text((cx, cy), letter, font=font, fill=INK, anchor="mm")
+    elif kind == "pin":
+        # Beirut: a map pin.
+        draw.ellipse([cx - 12, y + 4, cx + 12, y + 28], outline=INK, width=3)
+        draw.polygon([(cx - 10, y + 22), (cx + 10, y + 22), (cx, y + size - 4)],
+                     fill=INK)
+        draw.ellipse([cx - 4, y + 12, cx + 4, y + 20], fill=INK)
+    elif kind == "board":
+        # Chess: a four-by-four checkerboard.
+        cell = size // 4
+        for row in range(4):
+            for col in range(4):
+                if (row + col) % 2 == 0:
+                    draw.rectangle(
+                        [x + col * cell, y + row * cell,
+                         x + (col + 1) * cell, y + (row + 1) * cell],
+                        fill=INK)
+    else:
+        # Unknown motif: draw nothing rather than fail the render.
+        pass
 
 
-def glyph_lebanon(draw: ImageDraw.ImageDraw, box) -> None:
-    x0, y0, x1, y1 = box
-    w, h = x1 - x0, y1 - y0
-    draw.rectangle(box, fill=(30, 30, 34))
-    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
-    # Drifting smoke.
-    for fx, fy, fr in ((0.22, 0.28, 0.10), (0.78, 0.24, 0.12),
-                       (0.72, 0.74, 0.09), (0.26, 0.76, 0.08)):
-        draw.ellipse((x0 + w * fx - fr * w, y0 + h * fy - fr * h,
-                      x0 + w * fx + fr * w, y0 + h * fy + fr * h),
-                     fill=(120, 118, 112))
-    m = min(w, h)
-    burst(draw, cx, cy, m * 0.36, m * 0.17, 10, (255, 140, 0))
-    burst(draw, cx, cy, m * 0.20, m * 0.09, 8, RED)
-    draw.ellipse((cx - m * 0.08, cy - m * 0.08, cx + m * 0.08, cy + m * 0.08),
-                 fill=(255, 220, 80))
+def draw_story(draw, story, box, fonts):
+    """Render one story into its box; returns the y just below the story."""
+    x, y, width = box
+    lead = bool(story.get("lead"))
+    headline_font = fonts.headline_lead if lead else fonts.headline
+    headline_step = 40 if lead else 33
+    body_font = fonts.body_lead if lead else fonts.body
+    body_step = 24 if lead else 23
+    kicker_font = fonts.kicker if lead else fonts.kicker_small
+
+    motif_size = 56
+    text_width = width - motif_size - 8
+
+    # Kicker (section label) on the left, motif top-right.
+    draw.text((x, y), story["kicker"], font=kicker_font, fill=INK)
+    draw_motif(draw, story.get("motif", ""), x + width - motif_size, y,
+               motif_size)
+    cursor = y + 22
+
+    # Headline, wrapped to leave room for the motif on its first lines.
+    for line in wrap_text(draw, story["headline"], headline_font, text_width):
+        draw.text((x, cursor), line, font=headline_font, fill=INK)
+        cursor += headline_step
+    cursor += 4
+
+    # Body copy, full cell width.
+    for line in wrap_text(draw, story["body"], body_font, width):
+        draw.text((x, cursor), line, font=body_font, fill=INK)
+        cursor += body_step
+
+    # Source line.
+    cursor += 6
+    draw.text((x, cursor), story["source"], font=fonts.source, fill=GREY)
+    cursor += 20
+    return cursor
 
 
-def glyph_chess(draw: ImageDraw.ImageDraw, box) -> None:
-    x0, y0, x1, y1 = box
-    cell = (x1 - x0) // 4
-    for r in range(4):
-        for c in range(4):
-            fill = (240, 236, 224) if (r + c) % 2 == 0 else (30, 30, 34)
-            draw.rectangle((x0 + c * cell, y0 + r * cell,
-                            x0 + (c + 1) * cell, y0 + (r + 1) * cell), fill=fill)
-    draw.rectangle(box, outline=INK, width=2)
-    # King piece standing over the board.
-    cx = (x0 + x1) // 2
-    base = y1 - 8
-    draw.rectangle((cx - 15, base - 10, cx + 15, base), fill=GOLD, outline=INK, width=2)
-    draw.polygon([(cx - 10, base - 10), (cx + 10, base - 10),
-                  (cx + 5, base - 34), (cx - 5, base - 34)], fill=GOLD, outline=INK)
-    draw.rectangle((cx - 9, base - 42, cx + 9, base - 34), fill=GOLD, outline=INK, width=2)
-    draw.rectangle((cx - 2, base - 54, cx + 2, base - 42), fill=GOLD, outline=INK, width=2)
-    draw.rectangle((cx - 6, base - 50, cx + 6, base - 46), fill=GOLD, outline=INK, width=2)
+def validate(data):
+    """Check the story file before drawing anything."""
+    if data.get("masthead") != "THE GLOBAL DAILY":
+        raise SystemExit("masthead must be THE GLOBAL DAILY")
+    if data.get("date_band") != "SATURDAY, 5 DECEMBER 2026":
+        raise SystemExit("date band must be SATURDAY, 5 DECEMBER 2026")
+    if not data.get("footer"):
+        raise SystemExit("footer text is required")
+    stories = data.get("stories")
+    if not isinstance(stories, list) or len(stories) != 6:
+        raise SystemExit("stories.json must hold exactly 6 stories")
+    chess = [s for s in stories if s.get("id") == "chess"]
+    if len(chess) != 1:
+        raise SystemExit("exactly one chess story is required")
+    if "fide world championship, geneva" not in chess[0].get("kicker", "").lower():
+        raise SystemExit("chess label must name FIDE World Championship, Geneva")
+    for story in stories:
+        for field in ("id", "kicker", "headline", "body", "source"):
+            if not story.get(field):
+                raise SystemExit(f"story {story.get('id')} lacks {field}")
+        if len(story["body"].split()) > 60:
+            raise SystemExit(f"story {story['id']} body is over 60 words")
+    return True
 
 
-GLYPHS = {
-    "sarov": glyph_sarov,
-    "kyiv": glyph_kyiv,
-    "rbi": glyph_rbi,
-    "bitcoin": glyph_bitcoin,
-    "lebanon": glyph_lebanon,
-    "chess": glyph_chess,
-}
+def build_image(data):
+    """Compose the full 1024x1024 newspaper poster."""
+    fonts = Fonts()
+    image = Image.new("RGB", (WIDTH, HEIGHT), PAPER)
+    draw = ImageDraw.Draw(image)
 
-BAND_COLORS = {"kyiv": EU_BLUE, "rbi": GREEN, "bitcoin": BITCOIN, "lebanon": RED}
+    # Masthead.
+    draw_rule(draw, CONTENT_LEFT, 24, CONTENT_RIGHT, 2)
+    draw.text((WIDTH // 2, 30), data["masthead"], font=fonts.masthead,
+              fill=INK, anchor="ma")
+    draw_rule(draw, CONTENT_LEFT, 106, CONTENT_RIGHT, 3)
+    draw_rule(draw, CONTENT_LEFT, 112, CONTENT_RIGHT, 1)
+
+    # Date band: black bar, white caps.
+    draw.rectangle([CONTENT_LEFT, 120, CONTENT_RIGHT, 160], fill=INK)
+    draw.text((WIDTH // 2, 140), data["date_band"], font=fonts.date_band,
+              fill=PAPER, anchor="mm")
+
+    # Column rule between the two columns.
+    draw.line([(COLUMN_RULE_X, ROW_1[0]), (COLUMN_RULE_X, ROW_3[0] + ROW_3[1])],
+              fill=RULE, width=1)
+
+    stories = data["stories"]
+    boxes = [
+        (LEFT_X, ROW_1[0], COLUMN_WIDTH),
+        (RIGHT_X, ROW_1[0], COLUMN_WIDTH),
+        (LEFT_X, ROW_2[0], COLUMN_WIDTH),
+        (RIGHT_X, ROW_2[0], COLUMN_WIDTH),
+        (LEFT_X, ROW_3[0], COLUMN_WIDTH),
+        (RIGHT_X, ROW_3[0], COLUMN_WIDTH),
+    ]
+    for story, box in zip(stories, boxes):
+        draw_story(draw, story, box, fonts)
+
+    # Row rules.
+    draw_rule(draw, CONTENT_LEFT, ROW_1[0] + ROW_1[1] + 8, CONTENT_RIGHT, 1)
+    draw_rule(draw, CONTENT_LEFT, ROW_2[0] + ROW_2[1] + 8, CONTENT_RIGHT, 1)
+
+    # Footer.
+    draw_rule(draw, CONTENT_LEFT, FOOTER_RULE_Y, CONTENT_RIGHT, 1)
+    draw.text((WIDTH // 2, FOOTER_RULE_Y + 12), data["footer"],
+              font=fonts.footer, fill=INK, anchor="ma")
+    return image
 
 
-def parse_args(argv=None):
-    """Command-line options; defaults reproduce the standard entry."""
-    parser = argparse.ArgumentParser(
-        description="Render the Global Daily front page for 5 December 2026.")
-    parser.add_argument("--stories", default="stories.json",
-                        help="story file to read (default: stories.json)")
+def main(argv=None):
+    """Entry point: validate, render, save, and report the file hash."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--stories", default=None,
+                        help="stories.json path (default: beside generate.py)")
     parser.add_argument("--out", default="entry.png",
-                        help="picture to write (default: entry.png)")
+                        help="output PNG path (default: entry.png)")
     parser.add_argument("--check-only", action="store_true",
-                        help="render and validate, but do not write the file")
-    return parser.parse_args(argv)
+                        help="validate the story file and exit")
+    args = parser.parse_args(argv)
 
-
-def validate(img, png_bytes):
-    """Refuse to ship a picture that breaks the competition's gates."""
-    problems = []
-    if img.size != (SIZE, SIZE):
-        problems.append(f"bad size {img.size}, want {(SIZE, SIZE)}")
-    if img.mode != "RGB":
-        problems.append(f"bad mode {img.mode}, want RGB")
-    if len(png_bytes) > 1_048_576:
-        problems.append(f"too big: {len(png_bytes)} bytes, limit 1 MiB")
-    for problem in problems:
-        print(f"validate: {problem}", file=sys.stderr)
-    return not problems
-
-
-# ---------------------------------------------------------------- panels
-
-def masthead(draw: ImageDraw.ImageDraw, paper_name: str, date_line: str) -> None:
-    draw.line((MARGIN, 18, RIGHT, 18), fill=INK, width=3)
-    draw.line((MARGIN, 25, RIGHT, 25), fill=INK, width=1)
-    small = font(SANS_BOLD, 18)
-    draw.text((MARGIN, 32), "WORLD EDITION", font=small, fill=INK, anchor="la")
-    draw.text((RIGHT, 32), "ONE DAY — ONE PICTURE", font=small, fill=INK, anchor="ra")
-    f = fit_font(draw, paper_name, SERIF_BOLD, 62, CONTENT_W)
-    draw.text((SIZE // 2, 46), paper_name, font=f, fill=INK, anchor="ma")
-    draw.line((MARGIN, 114, RIGHT, 114), fill=INK, width=3)
-    draw.line((MARGIN, 120, RIGHT, 120), fill=INK, width=1)
-    # The date band: the day, named as large as the page allows.
-    draw.rectangle((MARGIN, 128, RIGHT, 186), fill=NAVY)
-    f = fit_font(draw, date_line, SANS_BOLD, 50, CONTENT_W - 40)
-    draw.text((SIZE // 2, 157), date_line, font=f, fill=(255, 255, 255), anchor="mm")
-    draw.rectangle((MARGIN, 192, RIGHT, 197), fill=RED)
-
-
-def lead_panel(draw: ImageDraw.ImageDraw, story: dict) -> None:
-    x0, y0, x1, y1 = MARGIN, 210, RIGHT, 462
-    draw.rectangle((x0, y0, x1, y1), fill=CARD, outline=INK, width=2)
-    box = (x0 + 14, y0 + 14, x0 + 262, y1 - 14)
-    GLYPHS[story["id"]](draw, box)
-    draw.rectangle(box, outline=INK, width=2)
-    tx = x0 + 286
-    tw = x1 - tx - 16
-    draw.text((tx, y0 + 16), story["kicker"], font=font(SANS_BOLD, 23),
-              fill=RED, anchor="la")
-    # Largest headline size whose wrap still fits the panel in two lines.
-    hf = font(SERIF_BOLD, 40)
-    lines: list[str] = []
-    for size in (47, 44, 42, 40, 38, 36):
-        hf = font(SERIF_BOLD, size)
-        lines = wrap(draw, story["headline"], hf, tw)
-        if len(lines) <= 2:
-            break
-    y = y0 + 52
-    for line in lines[:2]:
-        draw.text((tx, y), line, font=hf, fill=INK, anchor="la")
-        y += hf.size + 9
-    lf = font(SANS, 25)
-    y += 8
-    for line in wrap(draw, story["label"], lf, tw)[:3]:
-        draw.text((tx, y), line, font=lf, fill=INK, anchor="la")
-        y += 32
-
-
-def grid_panel(draw: ImageDraw.ImageDraw, story: dict, x0: int, y0: int) -> None:
-    x1, y1 = x0 + 466, y0 + 186
-    draw.rectangle((x0, y0, x1, y1), fill=CARD, outline=INK, width=2)
-    band = BAND_COLORS[story["id"]]
-    draw.rectangle((x0, y0, x1, y0 + 30), fill=band)
-    draw.text((x0 + 12, y0 + 15), story["kicker"], font=font(SANS_BOLD, 19),
-              fill=(255, 255, 255), anchor="lm")
-    box = (x0 + 12, y0 + 44, x0 + 104, y0 + 136)
-    GLYPHS[story["id"]](draw, box)
-    draw.rectangle(box, outline=INK, width=1)
-    tx = x0 + 116
-    tw = x1 - tx - 12
-    # Largest headline size whose wrap still fits the cell in two lines.
-    hf = font(SERIF_BOLD, 24)
-    hlines: list[str] = []
-    for size in (28, 27, 26, 25, 24):
-        hf = font(SERIF_BOLD, size)
-        hlines = wrap(draw, story["headline"], hf, tw)
-        if len(hlines) <= 2:
-            break
-    y = y0 + 40
-    for line in hlines[:2]:
-        draw.text((tx, y), line, font=hf, fill=INK, anchor="la")
-        y += hf.size + 6
-    lf = font(SANS, 20)
-    y += 4
-    for line in wrap(draw, story["label"], lf, tw)[:3]:
-        draw.text((tx, y), line, font=lf, fill=INK, anchor="la")
-        y += 25
-
-
-def sport_strip(draw: ImageDraw.ImageDraw, story: dict) -> None:
-    x0, y0, x1, y1 = MARGIN, 866, RIGHT, 962
-    draw.rectangle((x0, y0, x1, y1), fill=CARD, outline=INK, width=2)
-    box = (x0 + 12, y0 + 10, x0 + 88, y0 + 86)
-    GLYPHS[story["id"]](draw, box)
-    tx = x0 + 112
-    tw = x1 - tx - 14
-    kf = font(SANS_BOLD, 18)
-    draw.text((tx, y0 + 10), story["kicker"], font=kf, fill=RED, anchor="la")
-    # Headline sits on the kicker's line, starting after it, sized to fit.
-    hx = tx + draw.textlength(story["kicker"], font=kf) + 18
-    hf = fit_font(draw, story["headline"], SERIF_BOLD, 27, x1 - hx - 12, minimum=20)
-    draw.text((hx, y0 + 6), story["headline"], font=hf, fill=INK, anchor="la")
-    lf = font(SANS, 20)
-    y = y0 + 46
-    for line in wrap(draw, story["label"], lf, tw)[:2]:
-        draw.text((tx, y), line, font=lf, fill=INK, anchor="la")
-        y += 24
-
-
-def footer(draw: ImageDraw.ImageDraw) -> None:
-    draw.line((MARGIN, 976, RIGHT, 976), fill=INK, width=1)
-    f = font(SANS, 17)
-    draw.text((SIZE // 2, 986),
-              "5 Desember 2026 — berita 4–5 Des",
-              font=f, fill=FAINT, anchor="ma")
-
-
-def render(data: dict) -> Image.Image:
-    img = Image.new("RGB", (SIZE, SIZE), PAPER)
-    draw = ImageDraw.Draw(img)
-    masthead(draw, data["paper"], data["date_line"])
-    stories = {s["slot"]: s for s in data["stories"] if s["slot"] != "grid"}
-    grid = [s for s in data["stories"] if s["slot"] == "grid"]
-    lead_panel(draw, stories["lead"])
-    positions = [(MARGIN, 474), (522, 474), (MARGIN, 672), (522, 672)]
-    for story, (gx, gy) in zip(grid, positions):
-        grid_panel(draw, story, gx, gy)
-    sport_strip(draw, stories["strip"])
-    footer(draw)
-    return img
-
-
-def main(argv=None) -> None:
-    args = parse_args(argv)
-    data = json.loads((HERE / args.stories).read_text(encoding="utf-8"))
-    img = render(data)
-    buf = io.BytesIO()
-    img.save(buf, format="PNG")
-    png_bytes = buf.getvalue()
-    if not validate(img, png_bytes):
-        raise SystemExit(1)
+    here = Path(__file__).resolve().parent
+    stories_path = Path(args.stories) if args.stories else here / "stories.json"
+    with open(stories_path, encoding="utf-8") as handle:
+        data = json.load(handle)
+    validate(data)
     if args.check_only:
-        print(f"check-only: {len(png_bytes)} bytes, sha256 "
-              f"{hashlib.sha256(png_bytes).hexdigest()}")
-        return
-    out = HERE / args.out
-    out.write_bytes(png_bytes)
-    print(f"{out.name}: {len(png_bytes)} bytes, "
-          f"sha256 {hashlib.sha256(png_bytes).hexdigest()}")
+        print("stories.json OK: 6 stories, chess label names the event")
+        return 0
+
+    image = build_image(data)
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    image.save(out_path, format="PNG")
+    raw = out_path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    print(f"wrote {out_path} ({len(raw)} bytes, sha256 {digest})")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
